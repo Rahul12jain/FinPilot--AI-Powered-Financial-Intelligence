@@ -1,0 +1,12 @@
+{
+  "name": "finpilot",
+  "private": true,
+  "scripts": {
+    "dev": "node dev.mjs",
+    "frontend": "npm --prefix frontend run dev",
+    "backend": "node backend/local.cjs",
+    "build": "npm --prefix frontend run build",
+    "typecheck": "npm --prefix frontend run typecheck",
+    "lint": "npm --prefix frontend run lint"
+  }
+}
