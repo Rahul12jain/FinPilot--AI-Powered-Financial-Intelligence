@@ -1,0 +1,164 @@
+name: FinPilot CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Request a Vercel deployment of main after checks pass
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: finpilot-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - name: Check ESLint against the existing 16-error baseline
+        run: |
+          node --input-type=module <<'JS'
+          import { ESLint } from 'eslint';
+          const lint = new ESLint();
+          const results = await lint.lintFiles(['.']);
+          console.log((await lint.loadFormatter('stylish')).format(results));
+          const errors = results.reduce((n, r) => n + r.errorCount, 0);
+          if (results.some(r => r.fatalErrorCount) || errors > 16) process.exit(1);
+          if (errors) console.log('::warning::Existing ESLint errors: ' + errors);
+          JS
+      - run: npm run test --if-present
+      - name: Build React application
+        env:
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY }}
+        run: |
+          if [[ -z "$VITE_SUPABASE_URL" || -z "$VITE_SUPABASE_ANON_KEY" ]]; then
+            echo "::warning::Supabase variables missing. This build is for compilation checks only."
+          fi
+          npm run build
+          test -s dist/index.html
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request' && vars.VITE_SUPABASE_URL != '' && vars.VITE_SUPABASE_ANON_KEY != ''
+        with:
+          name: finpilot-frontend-${{ github.sha }}
+          path: frontend/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      mongo:
+        image: mongo:7
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1})'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      NODE_ENV: test
+      MONGO_URI: mongodb://127.0.0.1:27017/finpilot_ci
+      PORT: 5000
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci
+      - name: Check server syntax
+        run: git ls-files -z '*.js' '*.cjs' '*.mjs' | xargs -0 -n 1 node --check
+      - run: npm test --if-present
+      - name: Test the API against temporary MongoDB
+        run: |
+          node server.js &
+          api_pid=$!
+          trap 'kill "$api_pid" 2>/dev/null || true' EXIT
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 --max-time 5 http://127.0.0.1:5000/
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          const url = 'http://127.0.0.1:5000/api/transactions';
+          async function request(method, path, status, data) {
+            const res = await fetch(url + path, {
+              method, headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(data), signal: AbortSignal.timeout(15000)
+            });
+            assert.equal(res.status, status, method + ' ' + path);
+            return res.json();
+          }
+          const entry = { type: 'expense', amount: 50, category: 'Food', date: '2026-01-01' };
+          const created = await request('POST', '', 201, entry);
+          assert.ok(created._id);
+          const path = '/' + created._id;
+          const updated = await request('PUT', path, 200, { amount: 75 });
+          assert.equal(updated.amount, 75);
+          const list = await request('GET', '', 200);
+          assert.ok(list.some(row => row._id === created._id && row.amount === 75));
+          await request('DELETE', path, 200);
+          assert.ok(!(await request('GET', '', 200)).some(row => row._id === created._id));
+          await request('POST', '', 400, { ...entry, amount: -1 });
+          JS
+
+  deploy:
+    name: Request Vercel deployment
+    needs: [frontend, backend]
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: main
+      - name: Check production readiness
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            echo "::error::main changed. Run the workflow again for the latest commit."
+            exit 1
+          fi
+          if git grep -nE 'https?://(localhost|127[.]0[.]0[.]1):5000' -- frontend/src; then
+            echo "::error::Configure a hosted API before deploying. The frontend still calls localhost."
+            exit 1
+          fi
+      # Configure this hook for main and set the frontend environment in Vercel.
+      - name: Trigger Vercel build
+        env:
+          DEPLOY_HOOK: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
+        run: |
+          if [[ "$DEPLOY_HOOK" != https://api.vercel.com/v1/integrations/deploy/* ]]; then
+            echo "::error::Set VERCEL_DEPLOY_HOOK_URL to the deployment hook for main."
+            exit 1
+          fi
+          curl --fail --silent --show-error --max-time 30 -X POST "$DEPLOY_HOOK" -o /dev/null
